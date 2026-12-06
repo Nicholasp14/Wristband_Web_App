@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0e0f13">
+<title>Wristband Remote</title>
+<style>
+  :root {
+    --bg: #0e0f13;
+    --panel: #181a21;
+    --text: #f3f4f7;
+    --muted: #9aa0ae;
+    --accent: #7c5cff;
+    --ok: #3ddc84;
+    --bad: #ff5c6c;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 520px; margin: 0 auto; padding: 20px 16px 40px; }
+  h1 { font-size: 1.4rem; margin: 8px 0 4px; }
+  .sub { color: var(--muted); font-size: 0.9rem; margin: 0 0 18px; }
+
+  .status { display: flex; align-items: center; gap: 10px; padding: 12px 14px;
+    background: var(--panel); border-radius: 14px; margin-bottom: 14px; font-size: 0.95rem; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+  .dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .dot.err { background: var(--bad); }
+
+  button { font: inherit; border: 0; cursor: pointer; }
+  .primary { width: 100%; padding: 16px; border-radius: 14px; font-weight: 700; font-size: 1.05rem;
+    background: var(--accent); color: #fff; margin-bottom: 18px; }
+  .primary:disabled { opacity: 0.5; }
+
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .swatch { aspect-ratio: 1.15; border-radius: 16px; font-weight: 700; font-size: 0.85rem;
+    letter-spacing: 0.02em; color: #111; box-shadow: inset 0 -6px 0 rgba(0,0,0,0.18);
+    transition: transform 0.08s ease, opacity 0.2s ease; }
+  .swatch:active { transform: scale(0.94); }
+  .swatch.light { color: #111; }
+  .swatch.dark { color: #fff; }
+  .grid.disabled .swatch { opacity: 0.35; pointer-events: none; }
+
+  .row { display: flex; gap: 10px; margin-top: 16px; }
+  .secondary { flex: 1; padding: 14px; border-radius: 14px; background: var(--panel); color: var(--text);
+    font-weight: 600; }
+  .secondary.active { background: var(--accent); }
+  .secondary:disabled { opacity: 0.4; }
+
+  .note { color: var(--muted); font-size: 0.82rem; line-height: 1.45; margin-top: 22px; }
+  .unsupported { background: #3a1f25; color: #ffd6db; padding: 14px; border-radius: 14px; margin-bottom: 14px;
+    display: none; font-size: 0.92rem; line-height: 1.4; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Wristband Remote</h1>
+  <p class="sub">Control the wristband over Bluetooth.</p>
+
+  <div class="unsupported" id="unsupported">
+    This browser doesn't support Web Bluetooth. Open this page in <b>Chrome</b> on an Android phone.
+  </div>
+
+  <div class="status"><span class="dot" id="dot"></span><span id="statusText">Not connected</span></div>
+
+  <button class="primary" id="connectBtn">Connect</button>
+
+  <div class="grid disabled" id="grid"></div>
+
+  <div class="row">
+    <button class="secondary" id="autoBtn" disabled>Auto cycle</button>
+    <button class="secondary" id="offBtn" disabled>Disconnect</button>
+  </div>
+
+  <p class="note">
+    Hold the wristband close to the IR light, pointed straight at it.
+    If asked, allow "Nearby devices" access so the phone can find the controller.
+  </p>
+</main>
+
+<script>
+(() => {
+  const SERVICE = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
+  const CHAR    = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
+  const DEVICE_NAME = "PixMob-XIAO";
+
+  // [command sent to the XIAO, label, css color, dark-text?]
+  const COLORS = [
+    ["RED",      "Red",        "#ff3b3b", false],
+    ["GREEN",    "Green",      "#2bdc55", true],
+    ["BLUE",     "Blue",       "#2f62ff", false],
+    ["WHITE",    "White",      "#f4f4f4", true],
+    ["YELLOW",   "Yellow",     "#ffe629", true],
+    ["MAGENTA",  "Magenta",    "#ff2fd4", false],
+    ["TURQ",     "Turquoise",  "#22e0d1", true],
+    ["PINK",     "Pink",       "#ff82bd", true],
+    ["LTGREEN",  "Lt Green",   "#8dff72", true],
+    ["YELGREEN", "Yel Green",  "#c8ff3d", true],
+    ["LTBLUE",   "Lt Blue",    "#74c8ff", true],
+    ["ORANGE",   "Orange",     "#ff8c24", true],
+  ];
+
+  const $ = id => document.getElementById(id);
+  const dot = $("dot"), statusText = $("statusText"), grid = $("grid");
+  const connectBtn = $("connectBtn"), autoBtn = $("autoBtn"), offBtn = $("offBtn");
+
+  let device = null, characteristic = null;
+  let queue = Promise.resolve();
+  let autoTimer = null, autoIdx = 0;
+
+  if (!navigator.bluetooth) $("unsupported").style.display = "block";
+
+  // Build swatches
+  COLORS.forEach(([cmd, label, css, darkText]) => {
+    const b = document.createElement("button");
+    b.className = "swatch " + (darkText ? "light" : "dark");
+    b.style.background = css;
+    b.textContent = label;
+    b.addEventListener("click", () => { stopAuto(); send(cmd); });
+    grid.appendChild(b);
+  });
+
+  function setStatus(text, state) {
+    statusText.textContent = text;
+    dot.className = "dot" + (state ? " " + state : "");
+  }
+
+  function setConnected(on) {
+    grid.classList.toggle("disabled", !on);
+    autoBtn.disabled = !on;
+    offBtn.disabled = !on;
+    connectBtn.textContent = on ? "Connected" : (device ? "Reconnect" : "Connect");
+    connectBtn.disabled = on;
+  }
+
+  // Serialize writes so quick taps don't trigger "GATT operation already in progress".
+  function send(cmd) {
+    if (!characteristic) return Promise.resolve();
+    const data = new TextEncoder().encode(cmd);
+    queue = queue.then(async () => {
+      try {
+        if (characteristic.writeValueWithoutResponse) {
+          await characteristic.writeValueWithoutResponse(data);
+        } else {
+          await characteristic.writeValue(data);
+        }
+      } catch (e) {
+        // fall back to write-with-response once
+        try { await characteristic.writeValue(data); }
+        catch (e2) { setStatus("Send failed: " + e2.message, "err"); }
+      }
+    });
+    return queue;
+  }
+
+  async function connectGatt() {
+    setStatus("Connecting…");
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SERVICE);
+    characteristic = await svc.getCharacteristic(CHAR);
+    setConnected(true);
+    setStatus("Connected to " + (device.name || DEVICE_NAME), "on");
+  }
+
+  async function connect() {
+    try {
+      if (!device) {
+        device = await navigator.bluetooth.requestDevice({
+          filters: [{ services: [SERVICE] }],
+        });
+        device.addEventListener("gattserverdisconnected", onDisconnected);
+      }
+      await connectGatt();
+    } catch (e) {
+      if (e && e.name === "NotFoundError") {
+        setStatus("No device chosen", "");
+      } else {
+        setStatus("Couldn't connect: " + (e && e.message ? e.message : e), "err");
+      }
+      setConnected(false);
+    }
+  }
+
+  function onDisconnected() {
+    stopAuto();
+    characteristic = null;
+    setConnected(false);
+    setStatus("Disconnected. Tap Reconnect.", "err");
+  }
+
+  function stopAuto() {
+    if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
+    autoBtn.classList.remove("active");
+  }
+
+  function toggleAuto() {
+    if (autoTimer) { stopAuto(); return; }
+    autoBtn.classList.add("active");
+    const tick = () => {
+      send(COLORS[autoIdx][0]);
+      autoIdx = (autoIdx + 1) % COLORS.length;
+    };
+    tick();
+    autoTimer = setInterval(tick, 3000);
+  }
+
+  connectBtn.addEventListener("click", connect);
+  autoBtn.addEventListener("click", toggleAuto);
+  offBtn.addEventListener("click", () => {
+    stopAuto();
+    if (device && device.gatt.connected) device.gatt.disconnect();
+  });
+})();
+</script>
+</body>
+</html>
